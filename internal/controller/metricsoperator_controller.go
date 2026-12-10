@@ -51,7 +51,14 @@ import (
 	"github.com/openmcp-project/service-provider-metrics-operator/pkg/metricsoperator/secret"
 )
 
-const conditionReasonError = "ReconcileError"
+const (
+	conditionReasonError = "ReconcileError"
+
+	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
+	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
+	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
+	progressCheckInterval = 10 * time.Second
+)
 
 // ErrManagedResources is an end-user facing error if errors are present in Status.Resources.
 var ErrManagedResources = errors.New("resources contain reconcile errors")
@@ -83,7 +90,31 @@ func (r *MetricsOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *api
 	if resultContainsErrors || err != nil {
 		return ctrl.Result{}, updateStatusError(obj, resultContainsErrors, err)
 	}
-	return ctrl.Result{}, nil
+	return readinessResult(obj, managedResources), nil
+}
+
+// readinessResult returns when to check the managed resources again. It marks the MetricsOperator as
+// stalled if Flux has stopped retrying one of them and no other resource can still change that.
+func readinessResult(obj *apiv1alpha1.MetricsOperator, resources []apiv1alpha1.ManagedResource) ctrl.Result {
+	switch {
+	case allResourcesReady(resources):
+		return ctrl.Result{}
+	case ociRepositoryFailed(resources):
+		// The HelmRelease installs from the OCIRepository, so the dependency runs source -> release.
+		// A stalled source can't be cleared from downstream: a HelmRelease that is still pending is only
+		// waiting on a dead source. Report the stall instead of polling it forever.
+		serviceprovider.StatusProgressing(obj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	case anyResourceWaiting(resources):
+		// A resource that is still pending can clear another one's failure, e.g. a new chart version
+		// from the OCIRepository makes helm-controller retry a stalled HelmRelease.
+		return ctrl.Result{RequeueAfter: progressCheckInterval}
+	default:
+		// Flux has stopped retrying, so polling won't change anything. A spec change of the MetricsOperator
+		// triggers a reconcile; otherwise the runtime's default requeue checks again.
+		serviceprovider.StatusProgressing(obj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	}
 }
 
 // Delete is called on every delete event
@@ -372,6 +403,24 @@ func allResourcesReady(resources []apiv1alpha1.ManagedResource) bool {
 		}
 	}
 	return true
+}
+
+func ociRepositoryFailed(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Kind == "OCIRepository" && res.Phase == apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
+}
+
+func anyResourceWaiting(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Phase != apiv1alpha1.Ready && res.Phase != apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *MetricsOperatorReconciler) ensureInstanceID(ctx context.Context, obj *apiv1alpha1.MetricsOperator) error {
