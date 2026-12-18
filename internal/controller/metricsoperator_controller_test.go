@@ -4,13 +4,18 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
 	libutils "github.com/openmcp-project/openmcp-operator/lib/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -31,6 +36,7 @@ import (
 	"github.com/openmcp-project/service-provider-metrics-operator/pkg/metricsoperator/flux"
 	"github.com/openmcp-project/service-provider-metrics-operator/pkg/metricsoperator/helm"
 	"github.com/openmcp-project/service-provider-metrics-operator/pkg/metricsoperator/instance"
+	"github.com/openmcp-project/service-provider-metrics-operator/pkg/metricsoperator/resources"
 	"github.com/openmcp-project/service-provider-metrics-operator/pkg/metricsoperator/secret"
 	"github.com/openmcp-project/service-provider-metrics-operator/pkg/metricsoperator/testutils"
 )
@@ -425,4 +431,220 @@ func TestManageCaConfigMap_SyncsCaConfigMapToWorkloadCluster(t *testing.T) {
 	}, targetConfigMap)
 	require.NoError(t, err)
 	assert.Equal(t, sourceConfigMap.Data, targetConfigMap.Data)
+}
+
+// tokenIssuingInterceptor answers TokenRequests for ServiceAccounts, which the fake client doesn't do on its own.
+func tokenIssuingInterceptor() interceptor.Funcs {
+	return interceptor.Funcs{
+		SubResourceCreate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+			tr, ok := subResource.(*authenticationv1.TokenRequest)
+			if !ok || subResourceName != "token" {
+				return c.SubResource(subResourceName).Create(ctx, obj, subResource, opts...)
+			}
+			tr.Status.Token = "token"
+			tr.Status.ExpirationTimestamp = metav1.NewTime(time.Now().Add(time.Hour))
+			return nil
+		},
+	}
+}
+
+func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	restConfig := &rest.Config{Host: "https://cluster.example.com", TLSClientConfig: rest.TLSClientConfig{CAData: []byte("ca")}}
+	platform := testutils.CreateTestClusterWithClient(t, "platform").WithRESTConfig(restConfig)
+	workload := testutils.CreateTestClusterWithClient(t, "workload").WithRESTConfig(restConfig)
+	// The ServiceAccount exists already: on the first reconcile the token Secret on the workload cluster is
+	// reconciled before the ServiceAccount on the ControlPlane.
+	cpClient := fake.NewClientBuilder().
+		WithObjects(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: CPServiceAccount(flux.DefaultNamespace).Name, Namespace: flux.DefaultNamespace}}).
+		WithInterceptorFuncs(tokenIssuingInterceptor()).
+		Build()
+	cp := clusters.NewTestClusterFromClient("cp", cpClient).WithRESTConfig(restConfig)
+
+	r := &MetricsOperatorReconciler{OnboardingCluster: onboardingClient(), PlatformCluster: platform, PodNamespace: openmcpNS}
+	obj := moWithInstanceID()
+	obj.Spec.Version = version1
+	pc := &apiv1alpha1.ProviderConfig{
+		Spec: apiv1alpha1.ProviderConfigSpec{
+			Versions: []apiv1alpha1.MetricsOperatorVersion{{Version: version1, ChartVersion: version1, ChartURL: new("oci://example.com/chart")}},
+		},
+	}
+
+	// Flux hasn't reconciled the new HelmReleases yet, so the managed resources are not ready.
+	res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{MCPCluster: cp, WorkloadCluster: workload})
+	require.NoError(t, err)
+	assert.Equal(t, progressCheckInterval, res.RequeueAfter)
+	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
+}
+
+// ociRepository returns the managed OCIRepository in the given phase.
+func ociRepository(phase apiv1alpha1.InstancePhase) apiv1alpha1.ManagedResource {
+	return apiv1alpha1.ManagedResource{TypedObjectReference: corev1.TypedObjectReference{Kind: "OCIRepository"}, Phase: phase}
+}
+
+// helmRelease returns the managed HelmRelease in the given phase.
+func helmRelease(phase apiv1alpha1.InstancePhase) apiv1alpha1.ManagedResource {
+	return apiv1alpha1.ManagedResource{TypedObjectReference: corev1.TypedObjectReference{Kind: "HelmRelease"}, Phase: phase}
+}
+
+func TestReadinessResult(t *testing.T) {
+	tests := []struct {
+		name             string
+		resources        []apiv1alpha1.ManagedResource
+		working          bool
+		wantRequeueAfter time.Duration
+		wantReason       string
+	}{
+		{
+			name:       "all ready",
+			resources:  []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Ready}},
+			wantReason: "ReconcileSuccess",
+		},
+		{
+			name:             "one pending while working",
+			resources:        []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Pending}},
+			working:          true,
+			wantRequeueAfter: progressCheckInterval,
+			wantReason:       "Reconciling",
+		},
+		{
+			// Flux failed the current generation without stalling; polling every 10s won't fix it, so back off.
+			name:             "pending failure backs off",
+			resources:        []apiv1alpha1.ManagedResource{ociRepository(apiv1alpha1.Ready), helmRelease(apiv1alpha1.Pending)},
+			working:          false,
+			wantRequeueAfter: failedCheckInterval,
+			wantReason:       "Reconciling",
+		},
+		{
+			// Same phases, but Flux is still busy with the pending resource, so keep checking quickly.
+			name:             "pending while working requeues fast",
+			resources:        []apiv1alpha1.ManagedResource{ociRepository(apiv1alpha1.Ready), helmRelease(apiv1alpha1.Pending)},
+			working:          true,
+			wantRequeueAfter: progressCheckInterval,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "stalled HelmRelease",
+			resources:  []apiv1alpha1.ManagedResource{ociRepository(apiv1alpha1.Ready), helmRelease(apiv1alpha1.Failed)},
+			wantReason: "Stalled",
+		},
+		{
+			name:             "stalled HelmRelease while the OCIRepository is pending",
+			resources:        []apiv1alpha1.ManagedResource{ociRepository(apiv1alpha1.Pending), helmRelease(apiv1alpha1.Failed)},
+			working:          true,
+			wantRequeueAfter: progressCheckInterval,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "stalled OCIRepository while the HelmRelease is pending",
+			resources:  []apiv1alpha1.ManagedResource{ociRepository(apiv1alpha1.Failed), helmRelease(apiv1alpha1.Pending)},
+			wantReason: "Stalled",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := &apiv1alpha1.MetricsOperator{}
+			serviceprovider.StatusProgressing(obj, "Reconciling", "Reconcile in progress")
+			res := readinessResult(obj, tt.resources, tt.working)
+			assert.Equal(t, tt.wantRequeueAfter, res.RequeueAfter)
+			if tt.wantReason != "" {
+				cond := meta.FindStatusCondition(obj.Status.Conditions, serviceprovider.ServiceProviderConditionReady)
+				require.NotNil(t, cond)
+				assert.Equal(t, tt.wantReason, cond.Reason)
+			}
+		})
+	}
+}
+
+// TestReadinessResult_FluxConditions feeds the condition sets Flux actually leaves on the objects through the
+// real status functions into readinessResult. A failure without stalling keeps Reconciling=True; only Ready
+// tells busy (Unknown) from failed (False).
+func TestReadinessResult_FluxConditions(t *testing.T) {
+	const (
+		currentRevision = "1.0.0@sha256:current"
+		currentDigest   = "sha256:current"
+	)
+	readyConditions := []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue}}
+	// helm-controller after an install failure with retries left.
+	hrFailedConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed", Message: "boom"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingWithRetryReason},
+	}
+	// helm-controller while it runs an upgrade.
+	hrBusyConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: fluxmeta.ProgressingReason, Message: "Running 'upgrade' action"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason},
+	}
+	// source-controller after a failed fetch of a missing tag, and helm-controller waiting for that source.
+	ociFetchFailedConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: sourcev1.ReadOperationFailedReason, Message: "tag not found"},
+		{Type: sourcev1.FetchFailedCondition, Status: metav1.ConditionTrue, Reason: sourcev1.ReadOperationFailedReason},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingWithRetryReason},
+	}
+	hrSourceNotReadyConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "SourceNotReady", Message: "source not ready"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason, Message: "Fulfilling prerequisites"},
+	}
+	tests := []struct {
+		name             string
+		ociConditions    []metav1.Condition
+		ociRevision      string
+		hrConditions     []metav1.Condition
+		hrDigest         string
+		wantRequeueAfter time.Duration
+	}{
+		{
+			name:             "HelmRelease failed on the current chart without stalling backs off",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     hrFailedConditions,
+			hrDigest:         currentDigest,
+			wantRequeueAfter: failedCheckInterval,
+		},
+		{
+			name:             "HelmRelease upgrading the current chart requeues fast",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     hrBusyConditions,
+			hrDigest:         currentDigest,
+			wantRequeueAfter: progressCheckInterval,
+		},
+		{
+			// A typo'd chart version: the OCIRepository can't fetch the tag and the HelmRelease waits for it.
+			name:             "missing chart tag backs off",
+			ociConditions:    ociFetchFailedConditions,
+			hrConditions:     hrSourceNotReadyConditions,
+			wantRequeueAfter: failedCheckInterval,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster := resources.NewManagedCluster(nil, nil, "tenant", resources.PlatformCluster)
+			flux.ManageFluxResources(flux.ManageFluxResourcesParams{Cluster: cluster})
+			objects := cluster.GetObjects()
+			require.Len(t, objects, 2)
+			repo, ok := objects[0].GetObject().(*sourcev1.OCIRepository)
+			require.True(t, ok)
+			hr, ok := objects[1].GetObject().(*helmv2.HelmRelease)
+			require.True(t, ok)
+			repo.Status.Conditions = tt.ociConditions
+			if tt.ociRevision != "" {
+				repo.Status.Artifact = &fluxmeta.Artifact{Revision: tt.ociRevision}
+			}
+			hr.Status.Conditions = tt.hrConditions
+			hr.Status.LastAttemptedRevisionDigest = tt.hrDigest
+
+			results := make([]resources.Result, 0, len(objects))
+			for _, o := range objects {
+				results = append(results, resources.Result{Object: o, Cluster: cluster})
+			}
+			managed, working, containsError := resultsToResources(context.Background(), results)
+			require.False(t, containsError)
+
+			obj := &apiv1alpha1.MetricsOperator{}
+			serviceprovider.StatusProgressing(obj, "Reconciling", "Reconcile in progress")
+			res := readinessResult(obj, managed, working)
+			assert.Equal(t, tt.wantRequeueAfter, res.RequeueAfter)
+			assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
+		})
+	}
 }
