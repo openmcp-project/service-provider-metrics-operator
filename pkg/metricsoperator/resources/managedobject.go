@@ -57,6 +57,10 @@ type Status struct {
 	Phase    v1alpha1.InstancePhase
 	Message  string
 	Location v1alpha1.ResourceLocation
+	// Working reports whether Flux is still busy with the resource's current generation, as opposed to
+	// having failed on it (Ready=False). The readiness decision polls quickly while any not-ready resource
+	// is working and backs off otherwise.
+	Working bool
 }
 
 // NewManagedObject creates a new ManagedObject instance to manage the given client.Object.
